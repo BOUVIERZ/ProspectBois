@@ -515,6 +515,8 @@ function rendreZone(z) {
     </div>
     <button class="btn btn1" id="zReleve">📝 Nouveau relevé de dépérissement</button>
     <div class="releve-liste">${listeRelevesHtml(z)}</div>
+    ${obsDeZone(z).length ? `<button class="btn btn2" id="zCR" style="margin-top:10px">📄 Générer le compte rendu (IA)</button>` : ""}
+    ${z.compteRenduUrl ? `<a class="btn btn2" style="text-align:center;text-decoration:none;margin-top:8px" href="${esc(z.compteRenduUrl)}" target="_blank" rel="noopener">📁 Ouvrir le dernier compte rendu</a>` : ""}
     <details class="zone-parc"><summary>Parcelles du dossier (${ps.length})</summary>
       <button class="btn btn2" id="zImp" style="margin-top:10px">＋ Importer des parcelles</button>
       <button class="btn btn2" id="zRecentre" style="margin-top:8px">🔍 Recentrer la carte</button>
@@ -525,6 +527,7 @@ function rendreZone(z) {
   $("sheetCorps").querySelectorAll("[data-obs]").forEach(b => b.onclick = () => {
     const o = observations.find(x => x.id === b.dataset.obs); if (o) formReleve(z, o);
   });
+  if ($("zCR")) $("zCR").onclick = () => genererCompteRendu(z);
   $("zImp").onclick = () => { cibleImportZone = z.id; $("fichierZone").click(); };
   $("zRecentre").onclick = () => recentrerZone(z);
   $("zTous").onclick = async () => {
@@ -718,6 +721,45 @@ $("fichierObs").onchange = async e => {
   for (const f of files) { try { const blob = await reduirePhoto(f); releveEnCours.photos.push({ id: uuid(), blob, url: URL.createObjectURL(blob), saved: false }); } catch (_) { toast("Photo illisible", 1); } }
   majPhotosReleve();
 };
+
+// ---- Compte rendu IA (un par dossier) : relevés + photos → serveur Claude → document dans le Drive ----
+const MAX_PHOTOS_IA = 2;       // photos par relevé envoyées à l'IA
+const MAX_PHOTOS_TOTAL = 14;   // plafond global (coût + taille de l'envoi)
+async function genererCompteRendu(z) {
+  const os = obsDeZone(z);
+  if (!os.length) { toast("Aucun relevé à synthétiser", 1); return; }
+  if (!apiUrl || !user) { toast("Connexion requise pour générer le compte rendu", 1); return; }
+  if (!confirm(`Générer le compte rendu IA pour « ${z.nom} » (${os.length} relevé(s)) ?\n\nL'IA analyse les photos et vos notes. Comptez 30 à 60 secondes.`)) return;
+  const btn = $("zCR"); if (btn) { btn.disabled = true; btn.textContent = "⏳ Génération en cours… (30–60 s)"; }
+  try {
+    const toutesPhotos = (await dbAll("photos")).filter(p => p.module === z.module);
+    let total = 0; const releves = [];
+    for (const o of os.slice().reverse()) { // du plus ancien au plus récent
+      const images = [];
+      for (const ph of toutesPhotos.filter(p => p.obsId === o.id).slice(0, MAX_PHOTOS_IA)) {
+        if (total >= MAX_PHOTOS_TOTAL) break;
+        images.push(await b64(ph.blob)); total++;
+      }
+      releves.push({ parcelle: o.parcelleNom || "Hors parcelle", essence: o.essence || [], type: o.type || [], severite: o.severite || "", note: o.note || "", date: o.date || "", lat: o.lat, lng: o.lng, photos: images });
+    }
+    const r = await apiPost({
+      action: "compte_rendu_ia", module: z.module, zoneId: z.id,
+      dossier: { nom: z.nom || "", proprietaire: z.proprietaire || "", commune: z.commune || "", auteur: z.auteur || (user ? user.nom : "") },
+      releves
+    });
+    if (!r) { toast("Serveur injoignable — réessayez avec du réseau", 1); return; }
+    if (r.error) {
+      const msg = r.error === "cle_ia_absente" ? "Clé API non configurée sur le serveur (réglages Apps Script)"
+        : /inconnue/i.test(r.error) ? "Fonction IA absente du serveur : redéployez le web app (nouvelle version)"
+        : r.error === "ia_echec" ? "L'IA n'a pas répondu, réessayez dans un instant"
+        : r.error === "doc_echec" ? "Document impossible à créer (voir journal Apps Script)"
+        : "Erreur : " + r.error;
+      toast(msg, 1); return;
+    }
+    if (r.url) { z.compteRenduUrl = r.url; z.maj = Date.now(); await dbPut("zones", z); toast("Compte rendu généré ✓"); }
+    else toast("Compte rendu généré, mais lien non renvoyé", 1);
+  } finally { if (zoneCourante === z) rendreZone(z); }
+}
 
 // ---- Carte et couches -----------------------------------------
 // Catalogue tire de la configuration publique de cartes.gouv.fr (Geoplateforme IGN).
