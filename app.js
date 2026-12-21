@@ -110,7 +110,7 @@ function ha(m2) { return m2 ? (m2 / 10000).toLocaleString("fr-FR", { maximumFrac
 let dbp;
 function db() {
   return dbp = dbp || new Promise((ok, ko) => {
-    const r = indexedDB.open("prospectbois", 4);
+    const r = indexedDB.open("prospectbois", 5);
     r.onupgradeneeded = () => {
       const d = r.result;
       if (!d.objectStoreNames.contains("dossiers")) ["dossiers", "annots", "photos", "courriers"].forEach(s => d.createObjectStore(s, { keyPath: "id" }));
@@ -118,6 +118,9 @@ function db() {
       if (!d.objectStoreNames.contains("exclues")) d.createObjectStore("exclues", { keyPath: "id" });
       if (!d.objectStoreNames.contains("taches")) d.createObjectStore("taches", { keyPath: "id" });
       if (!d.objectStoreNames.contains("documents")) d.createObjectStore("documents", { keyPath: "id" });
+      // v5 — modules de suivi (sanitaire, reboisement) : dossiers de parcelles + relevés terrain
+      if (!d.objectStoreNames.contains("zones")) d.createObjectStore("zones", { keyPath: "id" });
+      if (!d.objectStoreNames.contains("observations")) d.createObjectStore("observations", { keyPath: "id" });
     };
     r.onsuccess = () => ok(r.result); r.onerror = () => ko(r.error);
   });
@@ -137,6 +140,8 @@ const dbDel = (s, k) => tx(s, "readwrite", x => x.delete(k));
 // ---- Etat -----------------------------------------------------
 let user = null, apiUrl = CFG.apiUrl || ls("pb5_api", "");
 let dossiers = [], annots = [], exclues = [], taches = [], icsCle = "", outil = null, dossierCourant = null, enAjout = false;
+// Modules de suivi (sanitaire / reboisement) — bibliothèque de dossiers de parcelles « façon Iphigénie »
+let zones = [], zoneCourante = null, cibleImportZone = null;
 let map, gpsPos = null, gpsWatch = null, gpsSuit = false;
 
 // ---- API ------------------------------------------------------
@@ -351,10 +356,206 @@ async function demarrer() {
   $("login").hidden = true;
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   dossiers = await dbAll("dossiers"); annots = await dbAll("annots"); exclues = await dbAll("exclues"); taches = await dbAll("taches");
+  zones = await dbAll("zones");
   initCarte(); dessinerProspections(); dessinerAnnots(); dessinerExclues(); majPastilleAgenda();
   majBanniere();
   synchroniser();
+  ouvrirModules();
 }
+// ---- Modules de l'application ----------------------------------
+let moduleCourant = "bois";
+const NOM_MODULE = { bois: "Prospection bois", reboisement_prosp: "Prospection reboisement", import: "Importation", sanitaire: "Suivi sanitaire", reboisement_suivi: "Suivi reboisement / travaux" };
+function ouvrirModules() { const m = $("modules"); if (m) m.hidden = false; }
+function ouvrirImport() {
+  ouvrirSheet("Importation", `<p class="note">Importez vos parcelles ou traces depuis QGIS, Iphigénie ou un GPS.</p><button class="btn btn2" id="iPoly">📥 Parcelles (KML, GeoJSON, Shapefile, GPX)</button><button class="btn btn2" id="iGpx" style="margin-top:8px">📥 Points et traces (GPX)</button>`);
+  $("iPoly").onclick = () => { fermerSheet(); demanderImportPoly(); };
+  $("iGpx").onclick = () => { fermerSheet(); $("fichierGpx").click(); };
+}
+function choisirModule(m) {
+  if (m === "bois") { quitterSuivi(); moduleCourant = "bois"; $("modules").hidden = true; return; }
+  if (m === "import") { quitterSuivi(); moduleCourant = "bois"; $("modules").hidden = true; ouvrirImport(); return; }
+  if (m === "sanitaire") { moduleCourant = "sanitaire"; $("modules").hidden = true; ouvrirSuivi("sanitaire"); return; }
+  toast("Module « " + (NOM_MODULE[m] || m) + " » en préparation — bientôt disponible");
+}
+[...document.querySelectorAll("#modules [data-mod]")].forEach(b => b.onclick = () => choisirModule(b.dataset.mod));
+
+// =================================================================
+//  MODULES DE SUIVI (sanitaire, reboisement) — « façon Iphigénie »
+//  Dossiers de parcelles importées → visibilité par parcelle → relevés
+// =================================================================
+const COUL_MODULE = { sanitaire: { o: "#c0661f", c: "#e08b3a" }, reboisement_suivi: { o: "#2e7d32", c: "#5cb85c" } };
+function quitterSuivi() { zoneCourante = null; if (gZones) gZones.clearLayers(); if (gObs) gObs.clearLayers(); }
+function zonesModule(m) { return zones.filter(z => z.module === m); }
+function nbParcelles(z) { return (z.parcelles || []).length; }
+function ringVersLatLng(ring) { return ring.map(c => [c[1], c[0]]); }
+function centreZone(z) {
+  const vis = (z.parcelles || []).filter(p => p.visible !== false && p.ring && p.ring.length);
+  const src = vis.length ? vis : (z.parcelles || []).filter(p => p.ring && p.ring.length);
+  if (!src.length) return null;
+  const pts = []; src.forEach(p => p.ring.forEach(c => pts.push([c[1], c[0]])));
+  return L.latLngBounds(pts);
+}
+
+// ---- Rendu des parcelles d'un dossier de suivi sur la carte -----
+function dessinerZone(z) {
+  if (!gZones) return;
+  gZones.clearLayers();
+  if (!z) return;
+  const col = COUL_MODULE[z.module] || COUL_MODULE.sanitaire;
+  (z.parcelles || []).forEach(p => {
+    if (p.visible === false || !p.ring || p.ring.length < 3) return;
+    L.polygon(ringVersLatLng(p.ring), { color: col.o, weight: 2, fillColor: col.c, fillOpacity: .18 })
+      .bindTooltip(p.nom || "", { sticky: true })
+      .addTo(gZones);
+  });
+}
+function recentrerZone(z) {
+  const b = centreZone(z);
+  if (b && b.isValid()) { try { map.fitBounds(b, { maxZoom: 17, padding: [40, 40] }); } catch (e) {} }
+  else toast("Aucune parcelle visible à afficher", 1);
+}
+
+// ---- Écran 1 : liste des dossiers du module (≈ « Traces / 18 dossiers ») ----
+function ouvrirSuivi(m) {
+  moduleCourant = m;
+  const liste = zonesModule(m);
+  const items = liste.length
+    ? liste.sort((a, b) => (b.maj || 0) - (a.maj || 0)).map(z => `
+      <button type="button" class="zone-item" data-zone="${z.id}">
+        <div class="zone-i-txt"><b>${esc(z.nom || "Sans nom")}</b>
+          <small>${esc([z.proprietaire, z.commune].filter(Boolean).join(" · ") || "—")}</small></div>
+        <span class="zone-i-nb">${nbParcelles(z)} parcelle${nbParcelles(z) > 1 ? "s" : ""}</span>
+        <span class="zone-i-chev">›</span>
+      </button>`).join("")
+    : `<p class="note" style="text-align:center;padding:24px 8px">Aucun dossier pour l'instant.<br>Créez-en un et importez vos parcelles (GPX, KML, Shapefile…).</p>`;
+  ouvrirSheet(NOM_MODULE[m], `
+    <button type="button" class="lien zone-retour" id="zModules">‹ Changer de module</button>
+    <button class="btn btn1" id="zNouv">＋ Nouveau dossier</button>
+    <div class="zone-liste">${items}</div>`, true);
+  $("zModules").onclick = () => { fermerSheet(); ouvrirModules(); };
+  $("zNouv").onclick = () => formNouvelleZone(m);
+  $("sheetCorps").querySelectorAll("[data-zone]").forEach(b => b.onclick = () => {
+    const z = zones.find(x => x.id === b.dataset.zone); if (z) ouvrirZone(z);
+  });
+}
+
+// ---- Formulaire : créer un dossier (nom libre + propriétaire/commune facultatifs) ----
+function formNouvelleZone(m) {
+  ouvrirSheet("Nouveau dossier", `
+    <label class="champ">Nom du dossier
+      <input id="zNom" type="text" placeholder="ex. Salève, ASLGF Mont Forchat…" autocomplete="off"></label>
+    <label class="champ">Propriétaire <small>(facultatif)</small>
+      <input id="zProp" type="text" placeholder="ex. M. GIROD" autocomplete="off"></label>
+    <label class="champ">Commune <small>(facultatif)</small>
+      <input id="zComm" type="text" placeholder="ex. Beaumont (74)" autocomplete="off"></label>
+    <button class="btn btn1" id="zCreer" style="margin-top:14px">Créer le dossier</button>`);
+  setTimeout(() => { const n = $("zNom"); if (n) n.focus(); }, 60);
+  $("zCreer").onclick = async () => {
+    const nom = ($("zNom").value || "").trim();
+    if (!nom) { toast("Donnez un nom au dossier", 1); return; }
+    const z = {
+      id: uuid(), module: m, nom, proprietaire: ($("zProp").value || "").trim(),
+      commune: ($("zComm").value || "").trim(), parcelles: [],
+      auteur: user ? user.nom : "", cree: isoJour(), maj: Date.now()
+    };
+    zones.push(z); await dbPut("zones", z);
+    ouvrirZone(z);
+    toast("Dossier « " + nom + " » créé");
+  };
+}
+
+// ---- Écran 2 : un dossier ouvert (≈ « Salève / 9 traces ») -------
+function ouvrirZone(z) {
+  zoneCourante = z;
+  moduleCourant = z.module;
+  dessinerZone(z);
+  recentrerZone(z);
+  rendreZone(z);
+}
+function rendreZone(z) {
+  const ps = z.parcelles || [];
+  const tousVis = ps.length && ps.every(p => p.visible !== false);
+  const lignes = ps.length
+    ? ps.map(p => `
+      <div class="parc-item ${p.visible === false ? "off" : ""}" data-pid="${p.id}">
+        <button type="button" class="parc-oeil" data-vis="${p.id}" title="Afficher / masquer">${p.visible === false ? "🚫" : "👁"}</button>
+        <button type="button" class="parc-nom" data-zoom="${p.id}"><b>${esc(p.nom || "Parcelle")}</b>
+          <small>${p.surface ? ha(p.surface) : "tracé importé"}</small></button>
+        <button type="button" class="parc-sup" data-sup="${p.id}" title="Supprimer">🗑</button>
+      </div>`).join("")
+    : `<p class="note" style="text-align:center;padding:18px 8px">Dossier vide — importez vos parcelles.</p>`;
+  ouvrirSheet(z.nom || "Dossier", `
+    <button type="button" class="lien zone-retour" id="zRetour">‹ ${esc(NOM_MODULE[z.module] || "Dossiers")}</button>
+    <div class="zone-tete">
+      <div><small>${esc([z.proprietaire, z.commune].filter(Boolean).join(" · ") || "Dossier de suivi")}</small>
+        <b>${ps.length} parcelle${ps.length > 1 ? "s" : ""}</b></div>
+      <button type="button" class="lien" id="zTous">${tousVis ? "Tout masquer" : "Tout afficher"}</button>
+    </div>
+    <button class="btn btn1" id="zImp">＋ Importer des parcelles</button>
+    <button class="btn btn2" id="zRecentre" style="margin-top:8px">🔍 Recentrer la carte</button>
+    <div class="parc-liste">${lignes}</div>`, true);
+  $("zRetour").onclick = () => ouvrirSuivi(z.module);
+  $("zImp").onclick = () => { cibleImportZone = z.id; $("fichierZone").click(); };
+  $("zRecentre").onclick = () => recentrerZone(z);
+  $("zTous").onclick = async () => {
+    const nv = !tousVis; ps.forEach(p => p.visible = nv); z.maj = Date.now();
+    await dbPut("zones", z); dessinerZone(z); rendreZone(z);
+  };
+  $("sheetCorps").querySelectorAll("[data-vis]").forEach(b => b.onclick = async () => {
+    const p = ps.find(x => x.id === b.dataset.vis); if (!p) return;
+    p.visible = p.visible === false ? true : false; z.maj = Date.now();
+    await dbPut("zones", z); dessinerZone(z); rendreZone(z);
+  });
+  $("sheetCorps").querySelectorAll("[data-zoom]").forEach(b => b.onclick = () => {
+    const p = ps.find(x => x.id === b.dataset.zoom); if (!p || !p.ring) return;
+    try { map.fitBounds(L.latLngBounds(ringVersLatLng(p.ring)), { maxZoom: 18, padding: [40, 40] }); } catch (e) {}
+    fermerSheet();
+  });
+  $("sheetCorps").querySelectorAll("[data-sup]").forEach(b => b.onclick = async () => {
+    const i = ps.findIndex(x => x.id === b.dataset.sup); if (i < 0) return;
+    if (!confirm("Supprimer cette parcelle du dossier ?")) return;
+    ps.splice(i, 1); z.maj = Date.now();
+    await dbPut("zones", z); dessinerZone(z); rendreZone(z);
+  });
+}
+
+// ---- Import RAPIDE dans un dossier (instantané, sans cadastre) ----
+async function importerDansZone(file) {
+  const z = zones.find(x => x.id === cibleImportZone);
+  if (!z) { toast("Dossier introuvable", 1); return; }
+  let polys;
+  try { polys = await lirePolygones(file); }
+  catch (e) { toast("Fichier illisible : " + (e.message || e), 1); return; }
+  if (!polys.length) { toast("Aucun tracé trouvé dans ce fichier", 1); return; }
+  let n = 0;
+  polys.forEach(poly => {
+    if (!poly.ring || poly.ring.length < 3) return;
+    const c = centreAnneau(poly.ring);
+    z.parcelles.push({
+      id: uuid(), nom: (poly.nom || "").trim() || "Parcelle " + (nbParcelles(z) + 1),
+      ring: poly.ring, lat: +c.lat.toFixed(6), lng: +c.lng.toFixed(6),
+      surface: aireRing(poly.ring), visible: true, source: file.name
+    });
+    n++;
+  });
+  z.maj = Date.now();
+  await dbPut("zones", z);
+  dessinerZone(z); recentrerZone(z); rendreZone(z);
+  toast(n + " parcelle" + (n > 1 ? "s" : "") + " importée" + (n > 1 ? "s" : "") + " dans « " + z.nom + " »");
+}
+// Surface approchée d'un anneau [lng,lat] en m² (projection équirectangulaire locale)
+function aireRing(ring) {
+  if (!ring || ring.length < 3) return 0;
+  const lat0 = ring.reduce((s, c) => s + c[1], 0) / ring.length;
+  const mx = 111320 * Math.cos(lat0 * Math.PI / 180), my = 110540;
+  let a = 0;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0] * mx, yi = ring[i][1] * my, xj = ring[j][0] * mx, yj = ring[j][1] * my;
+    a += xj * yi - xi * yj;
+  }
+  return Math.abs(a / 2);
+}
+$("fichierZone").onchange = async e => { const f = e.target.files[0]; e.target.value = ""; if (f && cibleImportZone) await importerDansZone(f); };
 
 // ---- Carte et couches -----------------------------------------
 // Catalogue tire de la configuration publique de cartes.gouv.fr (Geoplateforme IGN).
@@ -521,7 +722,7 @@ function appliquerCouches() {
   if (gExclues) { if (voirExc && !map.hasLayer(gExclues)) gExclues.addTo(map); if (!voirExc && map.hasLayer(gExclues)) map.removeLayer(gExclues); }
 }
 
-let gProspections, gAnnots, gTemp, gSel, gInitiales, gExclues, carteOk = false;
+let gProspections, gAnnots, gTemp, gSel, gInitiales, gExclues, gZones, gObs, carteOk = false;
 function initCarte() {
   if (carteOk) return; carteOk = true;
   const v = ls("pb5_vue", null);
@@ -530,6 +731,7 @@ function initCarte() {
   gProspections = L.featureGroup(); gInitiales = L.featureGroup().addTo(gProspections);
   gAnnots = L.featureGroup().addTo(map); gTemp = L.featureGroup().addTo(map); gSel = L.featureGroup().addTo(map);
   gExclues = L.featureGroup();
+  gZones = L.featureGroup().addTo(map); gObs = L.featureGroup().addTo(map);
   appliquerCouches();
   const zoomCls = () => $("map").classList.toggle("loin", map.getZoom() < 15);
   zoomCls();
@@ -2031,21 +2233,25 @@ async function importerGpx(file) {
   let txt; try { txt = await file.text(); } catch (e) { toast("Lecture du fichier impossible", 1); return; }
   const doc = new DOMParser().parseFromString(txt, "application/xml");
   if (doc.querySelector("parsererror") || doc.documentElement.nodeName.toLowerCase() !== "gpx") { toast("Fichier GPX illisible", 1); return; }
-  const nb = x => +(+x).toFixed(6); let n = 0;
+  const nb = x => +(+x).toFixed(6); let n = 0; const lot = [];
+  const localAnnot = (type, nom, pts, mesure) => { const a = { id: uuid(), type, nom, pts, mesure, auteur: user.nom, date: new Date().toLocaleDateString("fr-FR") }; annots.push(a); lot.push(a); return a; };
   for (const w of doc.getElementsByTagName("wpt")) {
     const la = nb(w.getAttribute("lat")), lo = nb(w.getAttribute("lon"));
     if (!isFinite(la) || !isFinite(lo)) continue;
     const nom = (w.getElementsByTagName("name")[0] || {}).textContent || "Point importé";
-    await creerAnnot("repere", nom, [[la, lo]], ""); n++;
+    localAnnot("repere", nom, [[la, lo]], ""); n++;
   }
   const lignes = [...doc.getElementsByTagName("trk"), ...doc.getElementsByTagName("rte")];
   for (const t of lignes) {
     const nom = (t.getElementsByTagName("name")[0] || {}).textContent || "Trace importée";
     const pts = [...t.getElementsByTagName("trkpt"), ...t.getElementsByTagName("rtept")].map(p => [nb(p.getAttribute("lat")), nb(p.getAttribute("lon"))]).filter(p => isFinite(p[0]) && isFinite(p[1]));
-    if (pts.length > 1) { await creerAnnot("trace", nom, pts, fmtLong(longueur(pts.map(x => L.latLng(x[0], x[1]))))); n++; }
+    if (pts.length > 1) { localAnnot("trace", nom, pts, fmtLong(longueur(pts.map(x => L.latLng(x[0], x[1]))))); n++; }
   }
+  // Écriture locale en un lot, puis un seul envoi au serveur en arrière-plan (fini l'aller-retour réseau par point).
+  for (const a of lot) { await dbPut("annots", a); await dbPut("queue", { action: "save_annot", data: a }); }
   dessinerAnnots();
   toast(n ? `${n} élément(s) GPX importé(s)` : "Aucun point ou trace dans ce GPX", n ? 0 : 1);
+  if (lot.length) vider().then(majBanniere).catch(() => {});
 }
 
 // ---- Import de polygones (KML/KMZ, GeoJSON, Shapefile .zip, GPX) → dossier « IMPORT » ----
@@ -2358,7 +2564,6 @@ function labelParcelleDrive(p) {
 async function fileDocuments(d) {
   const lettres = await genererCourriers(d), fiche = await ficheDossier(d);
   await dbPut("courriers", fiche);
-  await dbPut("queue", { action: "save_dossier", data: pourServeur(d), dossierId: d.id });
   await dbPut("queue", { action: "vider_courriers", dossierId: d.id, dossierNom: d.nom });
   // Chaque courrier est classe dans le sous-dossier de chaque parcelle qu'il concerne.
   for (const l of lettres) {
@@ -2373,15 +2578,17 @@ async function enregistrerDossier(d) {
   d.brouillon = false; d.enregistre = true; d.modifie = new Date().toISOString();
   if (d.auteurId === user.id) d.donnees._contact = monContact();
   await dbPut("dossiers", d);
-  await fileDocuments(d);
+  // Les données du dossier sont mises en file tout de suite : l'enregistrement est instantané et sans perte.
+  await dbPut("queue", { action: "save_dossier", data: pourServeur(d), dossierId: d.id });
   for (const x of await dbAll("photos")) if (x.dossierId === d.id && !x.envoye) {
     await dbPut("queue", { action: "save_file", source: "photos", ref: x.id, dossierId: d.id, dossierNom: d.nom, sousDossier: "Photos" });
     x.envoye = true; await dbPut("photos", x);
   }
   dessinerProspections();
   enAjout = false; vueDossier = "fiche"; afficherDossier();
-  const ok = await vider();
-  toast(ok ? "Dossier enregistré et envoyé" : "Dossier enregistré, envoi dès que possible");
+  toast("Dossier enregistré");
+  // Génération des courriers / fiche récap puis envoi au serveur en arrière-plan : ça ne bloque plus l'enregistrement.
+  (async () => { try { await fileDocuments(d); await vider(); } catch (e) {} majBanniere(); })();
 }
 
 // ---- Documents Word -------------------------------------------
@@ -2774,6 +2981,7 @@ $("sheetFermer").onclick = () => {
   fermerSheet(); parcelleInfo = null;
   if (dossierCourant) { dossierCourant = null; vueDossier = "fiche"; gSel.clearLayers(); enAjout = false; if (outil === "saisie") choisirOutil("info"); }
 };
+$("btnModules").onclick = ouvrirModules;
 $("btnCouches").onclick = panneauCouches;
 $("btnRecherche").onclick = panneauRecherche;
 $("banEnvoi").onclick = () => { toast("Envoi en cours…"); synchroniser().then(majBanniere); };
@@ -2826,10 +3034,11 @@ $("btnDossiers").onclick = listeDossiers;
 $("btnAgenda").onclick = ouvrirAgenda;
 $("btnCompte").onclick = async () => {
   const n = await nbAttente();
-  ouvrirSheet(user.nom, `<div class="ligne"><span>Identifiant</span><span>${esc(user.id)}</span></div><div class="ligne"><span>En attente d'envoi</span><span>${n}</span></div><h3>Coordonnées reprises dans les courriers</h3><label for="cEmail">E-mail</label><input id="cEmail" type="email" value="${esc(user.email || "")}"><label for="cTel" style="margin-top:10px">Téléphone</label><input id="cTel" type="tel" value="${esc(user.tel || "")}"><label for="cPerso" style="margin-top:10px">E-mail perso (pour recevoir tes documents)</label><input id="cPerso" type="email" placeholder="adresse@perso.fr" value="${esc(user.emailPerso || "")}"><button class="btn btn2" id="cProfil">Enregistrer mes coordonnées</button><h3>Suivi</h3><div class="ligne"><span>Rappel par e-mail après</span><span>${delaiRappel()} jours sans action</span></div><p class="note">Délai commun à l'équipe, modifiable dans l'onglet « Reglages » du Google Sheets.</p><h3>Application</h3>${n ? `<div class="alerte">⚠️ ${n} enregistrement(s) pas encore envoyé(s). Restez sur le réseau et ne supprimez pas l'appli tant que ce n'est pas à zéro.</div>` : ""}<button class="btn btn2" id="cSync">🔄 Synchroniser</button><button class="btn btn2" id="cSauve">💾 Sauvegarder mes données (fichier)</button><p class="note">La sauvegarde télécharge une copie de tous tes dossiers. À faire avant toute mise à jour ou réinstallation, par sécurité.</p><h3>Importer des parcelles (polygones)</h3><button class="btn btn2" id="cPolyImp">📥 Importer KML, GeoJSON, Shapefile, GPX</button><p class="note">Chaque polygone est rattaché au cadastre (section, n°, zonage) et crée un dossier « IMPORT ». KMZ et Shapefile (.zip) acceptés. Depuis QGIS ou Iphigénie.</p><h3>Import / export GPX</h3><button class="btn btn2" id="cGpxImp">📥 Importer un fichier GPX</button><button class="btn btn2" id="cGpxExp">📤 Exporter tout en GPX</button><p class="note">Points → repères, traces → traces, parcelles → contours. Compatible Iphigénie, QGIS, GPS…</p>${user.sheetUrl ? `<a class="btn btn2" style="text-align:center;text-decoration:none" href="${esc(user.sheetUrl)}" target="_blank" rel="noopener">Ouvrir le Google Sheets</a>` : ""}<button class="btn danger" id="cDeco">Se déconnecter</button>`);
+  ouvrirSheet(user.nom, `<div class="ligne"><span>Identifiant</span><span>${esc(user.id)}</span></div><div class="ligne"><span>En attente d'envoi</span><span>${n}</span></div><h3>Coordonnées reprises dans les courriers</h3><label for="cEmail">E-mail</label><input id="cEmail" type="email" value="${esc(user.email || "")}"><label for="cTel" style="margin-top:10px">Téléphone</label><input id="cTel" type="tel" value="${esc(user.tel || "")}"><label for="cPerso" style="margin-top:10px">E-mail perso (pour recevoir tes documents)</label><input id="cPerso" type="email" placeholder="adresse@perso.fr" value="${esc(user.emailPerso || "")}"><button class="btn btn2" id="cProfil">Enregistrer mes coordonnées</button><h3>Suivi</h3><div class="ligne"><span>Rappel par e-mail après</span><span>${delaiRappel()} jours sans action</span></div><p class="note">Délai commun à l'équipe, modifiable dans l'onglet « Reglages » du Google Sheets.</p><h3>Application</h3>${n ? `<div class="alerte">⚠️ ${n} enregistrement(s) pas encore envoyé(s). Restez sur le réseau et ne supprimez pas l'appli tant que ce n'est pas à zéro.</div>` : ""}<button class="btn btn2" id="cModule">🧩 Changer de module</button><button class="btn btn2" id="cSync">🔄 Synchroniser</button><button class="btn btn2" id="cSauve">💾 Sauvegarder mes données (fichier)</button><p class="note">La sauvegarde télécharge une copie de tous tes dossiers. À faire avant toute mise à jour ou réinstallation, par sécurité.</p><h3>Importer des parcelles (polygones)</h3><button class="btn btn2" id="cPolyImp">📥 Importer KML, GeoJSON, Shapefile, GPX</button><p class="note">Chaque polygone est rattaché au cadastre (section, n°, zonage) et crée un dossier « IMPORT ». KMZ et Shapefile (.zip) acceptés. Depuis QGIS ou Iphigénie.</p><h3>Import / export GPX</h3><button class="btn btn2" id="cGpxImp">📥 Importer un fichier GPX</button><button class="btn btn2" id="cGpxExp">📤 Exporter tout en GPX</button><p class="note">Points → repères, traces → traces, parcelles → contours. Compatible Iphigénie, QGIS, GPS…</p>${user.sheetUrl ? `<a class="btn btn2" style="text-align:center;text-decoration:none" href="${esc(user.sheetUrl)}" target="_blank" rel="noopener">Ouvrir le Google Sheets</a>` : ""}<button class="btn danger" id="cDeco">Se déconnecter</button>`);
   $("cPolyImp").onclick = () => demanderImportPoly();
   $("cGpxImp").onclick = () => $("fichierGpx").click();
   $("cGpxExp").onclick = () => exporterGpx(null);
+  $("cModule").onclick = () => { fermerSheet(); ouvrirModules(); };
   $("cSync").onclick = async () => { await synchroniser(); toast("Synchronisation terminée"); };
   $("cDeco").onclick = deconnexion;
   $("cSauve").onclick = exporterSauvegarde;
