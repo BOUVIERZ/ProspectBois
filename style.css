@@ -346,3 +346,52 @@ body:not(.locked) #banAttente,#banAttente:not([hidden])~.top{}
 .guidage .g-fin{flex:0 0 auto;padding:8px 12px;border:none;border-radius:10px;background:rgba(255,255,255,.14);color:#fff;font-weight:700;cursor:pointer;}
 .cible-borne{font-size:24px;text-align:center;filter:drop-shadow(0 1px 2px rgba(0,0,0,.6));}
 .guidage[hidden]{display:none;}
+.vignettes{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 2px;}
+.vignettes[hidden]{display:none;}
+.vign{position:relative;width:62px;height:62px;border-radius:10px;border:1px solid var(--ligne);background:rgba(255,255,255,.05);padding:0;overflow:hidden;cursor:pointer;flex:0 0 auto;}
+.vign img{width:100%;height:100%;object-fit:cover;display:block;}
+.vign .v-ico{font-size:26px;line-height:62px;}
+.vign .v-wait{position:absolute;right:2px;bottom:2px;font-size:12px;background:rgba(0,0,0,.55);border-radius:6px;padding:0 2px;}
+.doc-plein{position:fixed;inset:0;z-index:1200;background:rgba(10,18,10,.96);display:flex;flex-direction:column;}
+.doc-plein .cp-barre{display:flex;align-items:center;gap:8px;padding:10px;flex-wrap:wrap;}
+.doc-plein .dv-nom{color:#fff;font-size:13px;max-width:40vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.doc-plein .dv-sp{flex:1;}
+.doc-zone{flex:1;overflow:auto;display:flex;align-items:center;justify-content:center;padding:10px;}
+.doc-zone img{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px;}
+.doc-pdf{color:#fff;text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px;}
+.doc-pdf span{font-size:54px;}
+/* Sélecteur de modules */
+.modules-box{max-width:460px;}
+.mod-sous{color:var(--doux,#9fb89f);margin:2px 0 14px;font-size:14px;}
+.mod-carte{display:flex;align-items:center;gap:12px;width:100%;text-align:left;background:rgba(255,255,255,.06);border:1px solid var(--ligne,#2c4a2c);border-radius:14px;padding:12px 14px;margin-bottom:10px;color:#fff;cursor:pointer;position:relative;}
+.mod-carte:hover{background:rgba(109,154,58,.18);}
+.mod-carte>span{font-size:28px;flex:0 0 auto;}
+.mod-carte b{display:block;font-size:15px;}
+.mod-carte small{display:block;color:var(--doux,#9fb89f);font-size:12px;margin-top:2px;}
+.mod-carte .mod-soon{position:absolute;top:8px;right:10px;font-size:10px;font-style:normal;background:#d08a1c;color:#1a2e1a;font-weight:700;padding:1px 7px;border-radius:999px;}
+.mod-carte .mod-svg{flex:0 0 auto;display:flex;align-items:center;justify-content:center;width:30px;}
+
+/* ---- Modules de suivi (sanitaire / reboisement) : dossiers de parcelles ---- */
+.btn1{background:var(--ambre);color:#1a2e1a;}
+.zone-retour{margin:0 0 10px;text-align:left;display:inline-block;}
+.champ{display:block;margin:12px 0 2px;font-size:13px;color:var(--sauge);font-weight:600;}
+.champ small{font-weight:400;opacity:.8;}
+.champ input{display:block;width:100%;margin-top:5px;box-sizing:border-box;padding:11px 12px;border-radius:10px;border:1px solid var(--ligne);background:rgba(0,0,0,.18);color:var(--blanc);font-size:15px;}
+.zone-liste{margin-top:12px;display:flex;flex-direction:column;gap:8px;}
+.zone-item{display:flex;align-items:center;gap:10px;width:100%;text-align:left;border:1px solid var(--ligne);background:rgba(0,0,0,.18);border-radius:12px;padding:12px 13px;color:var(--blanc);}
+.zone-i-txt{flex:1 1 auto;min-width:0;}
+.zone-i-txt b{display:block;font-size:15px;}
+.zone-i-txt small{display:block;color:var(--sauge);font-size:12.5px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.zone-i-nb{flex:0 0 auto;font-size:12px;color:var(--sauge);background:rgba(255,255,255,.08);border-radius:999px;padding:3px 9px;}
+.zone-i-chev{flex:0 0 auto;font-size:20px;color:var(--sauge);line-height:1;}
+.zone-tete{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:2px 0 10px;}
+.zone-tete small{display:block;color:var(--sauge);font-size:12.5px;}
+.zone-tete b{font-size:15px;}
+.parc-liste{margin-top:14px;display:flex;flex-direction:column;gap:6px;}
+.parc-item{display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--ligne);padding:4px 0;}
+.parc-item.off{opacity:.5;}
+.parc-oeil{flex:0 0 auto;width:40px;height:40px;border:0;background:rgba(255,255,255,.07);border-radius:10px;font-size:18px;}
+.parc-nom{flex:1 1 auto;min-width:0;text-align:left;border:0;background:none;color:var(--blanc);padding:4px 2px;}
+.parc-nom b{display:block;font-size:14.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.parc-nom small{display:block;color:var(--sauge);font-size:12px;}
+.parc-sup{flex:0 0 auto;width:38px;height:38px;border:0;background:none;font-size:16px;opacity:.75;}
