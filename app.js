@@ -141,7 +141,7 @@ const dbDel = (s, k) => tx(s, "readwrite", x => x.delete(k));
 let user = null, apiUrl = CFG.apiUrl || ls("pb5_api", "");
 let dossiers = [], annots = [], exclues = [], taches = [], icsCle = "", outil = null, dossierCourant = null, enAjout = false;
 // Modules de suivi (sanitaire / reboisement) — bibliothèque de dossiers de parcelles « façon Iphigénie »
-let zones = [], zoneCourante = null, cibleImportZone = null;
+let zones = [], zoneCourante = null, cibleImportZone = null, observations = [], releveEnCours = null;
 let map, gpsPos = null, gpsWatch = null, gpsSuit = false;
 
 // ---- API ------------------------------------------------------
@@ -356,7 +356,7 @@ async function demarrer() {
   $("login").hidden = true;
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   dossiers = await dbAll("dossiers"); annots = await dbAll("annots"); exclues = await dbAll("exclues"); taches = await dbAll("taches");
-  zones = await dbAll("zones");
+  zones = await dbAll("zones"); observations = await dbAll("observations");
   initCarte(); dessinerProspections(); dessinerAnnots(); dessinerExclues(); majPastilleAgenda();
   majBanniere();
   synchroniser();
@@ -469,8 +469,30 @@ function ouvrirZone(z) {
   zoneCourante = z;
   moduleCourant = z.module;
   dessinerZone(z);
+  dessinerObs(z);
   recentrerZone(z);
   rendreZone(z);
+}
+// Relevés d'un dossier
+function obsDeZone(z) { return observations.filter(o => o.zoneId === z.id).sort((a, b) => (b.cree || 0) - (a.cree || 0)); }
+// Parcelle du dossier qui contient un point GPS (point-dans-polygone, anneaux en [lng,lat]).
+function detecterParcelle(z, lat, lng) {
+  for (const p of (z.parcelles || [])) if (p.ring && p.ring.length >= 3 && dansPolygone(lng, lat, p.ring)) return p;
+  return null;
+}
+// Icône « sapin sec » pour marquer un relevé de dépérissement sur la carte.
+const SVG_SAPIN_SEC = '<svg viewBox="0 0 24 24" width="26" height="26"><polygon points="12,2 8.5,8 10.5,8 7.5,13 9.5,13 6,19 18,19 14.5,13 16.5,13 13.5,8 15.5,8" fill="#9c5a24" stroke="#5a3a1a" stroke-width="0.6"/><rect x="11.2" y="19" width="1.6" height="3" fill="#5a3a1a"/></svg>';
+function dessinerObs(z) {
+  if (!gObs) return;
+  gObs.clearLayers();
+  if (!z) return;
+  obsDeZone(z).forEach(o => {
+    if (!isFinite(o.lat) || !isFinite(o.lng)) return;
+    const m = L.marker([o.lat, o.lng], { icon: L.divIcon({ className: "marq-obs", html: `<span class="mo-pin">${SVG_SAPIN_SEC}</span>`, iconSize: [30, 30], iconAnchor: [15, 28] }) });
+    m.bindTooltip((o.parcelleNom || "Hors parcelle") + " · " + frDate(o.date), { direction: "top" });
+    m.on("click", ev => { L.DomEvent.stopPropagation(ev); formReleve(z, o); });
+    m.addTo(gObs);
+  });
 }
 function rendreZone(z) {
   const ps = z.parcelles || [];
@@ -491,10 +513,18 @@ function rendreZone(z) {
         <b>${ps.length} parcelle${ps.length > 1 ? "s" : ""}</b></div>
       <button type="button" class="lien" id="zTous">${tousVis ? "Tout masquer" : "Tout afficher"}</button>
     </div>
-    <button class="btn btn1" id="zImp">＋ Importer des parcelles</button>
-    <button class="btn btn2" id="zRecentre" style="margin-top:8px">🔍 Recentrer la carte</button>
-    <div class="parc-liste">${lignes}</div>`, true);
+    <button class="btn btn1" id="zReleve">📝 Nouveau relevé de dépérissement</button>
+    <div class="releve-liste">${listeRelevesHtml(z)}</div>
+    <details class="zone-parc"><summary>Parcelles du dossier (${ps.length})</summary>
+      <button class="btn btn2" id="zImp" style="margin-top:10px">＋ Importer des parcelles</button>
+      <button class="btn btn2" id="zRecentre" style="margin-top:8px">🔍 Recentrer la carte</button>
+      <div class="parc-liste">${lignes}</div>
+    </details>`, true);
   $("zRetour").onclick = () => ouvrirSuivi(z.module);
+  $("zReleve").onclick = () => nouveauReleve(z);
+  $("sheetCorps").querySelectorAll("[data-obs]").forEach(b => b.onclick = () => {
+    const o = observations.find(x => x.id === b.dataset.obs); if (o) formReleve(z, o);
+  });
   $("zImp").onclick = () => { cibleImportZone = z.id; $("fichierZone").click(); };
   $("zRecentre").onclick = () => recentrerZone(z);
   $("zTous").onclick = async () => {
@@ -556,6 +586,138 @@ function aireRing(ring) {
   return Math.abs(a / 2);
 }
 $("fichierZone").onchange = async e => { const f = e.target.files[0]; e.target.value = ""; if (f && cibleImportZone) await importerDansZone(f); };
+
+// ---- Relevé de dépérissement (photo + description + GPS + parcelle auto) ----
+const ESSENCES_SUIVI = ["Épicéa", "Sapin", "Douglas", "Mélèze", "Pin", "Hêtre", "Chêne", "Frêne", "Châtaignier", "Érable", "Autre"];
+const TYPES_DEPER = ["Scolytes", "Sécheresse / stress hydrique", "Chalarose (frêne)", "Gui", "Chablis / volis", "Pourriture / Fomes", "Défoliation", "Autre"];
+const SEVERITES = ["Léger", "Modéré", "Fort", "Généralisé"];
+const COUL_SEV = { "Léger": "#4a9d4a", "Modéré": "#c8821a", "Fort": "#d35400", "Généralisé": "#c0392b" };
+function listeRelevesHtml(z) {
+  const os = obsDeZone(z);
+  if (!os.length) return `<p class="note" style="padding:8px 2px">Aucun relevé. Sur une parcelle qui dépérit, touchez « Nouveau relevé » : prenez une photo et décrivez — la position GPS et la parcelle sont ajoutées automatiquement.</p>`;
+  return `<div class="rel-tete"><b>${os.length} relevé${os.length > 1 ? "s" : ""}</b></div>` + os.map(o => {
+    const sev = o.severite ? `<span class="rel-sev" style="--c:${COUL_SEV[o.severite] || "#888"}">${esc(o.severite)}</span>` : "";
+    const sous = [o.parcelleNom || "Hors parcelle", frDate(o.date)].filter(Boolean).join(" · ");
+    const resume = ((o.type && o.type.length ? o.type.join(", ") + ". " : "") + (o.note || "")).trim();
+    return `<button type="button" class="rel-item" data-obs="${o.id}"><div class="rel-txt"><div class="rel-l1"><b>${esc(o.parcelleNom || "Hors parcelle")}</b> ${sev}</div><small>${esc(sous)}</small>${resume ? `<p class="rel-note">${esc(resume.slice(0, 120))}${resume.length > 120 ? "…" : ""}</p>` : ""}</div>${o.nbPhotos ? `<span class="rel-ph">📷 ${o.nbPhotos}</span>` : ""}<span class="zone-i-chev">›</span></button>`;
+  }).join("");
+}
+// Démarre un nouveau relevé : capture la position et la parcelle, puis ouvre le formulaire.
+function nouveauReleve(z) {
+  demarrerGps(false);
+  const lat = gpsPos ? +gpsPos.lat.toFixed(6) : null, lng = gpsPos ? +gpsPos.lng.toFixed(6) : null;
+  const p = (lat != null) ? detecterParcelle(z, lat, lng) : null;
+  const r = { id: uuid(), zoneId: z.id, module: z.module, lat, lng, parcelleId: p ? p.id : "", parcelleNom: p ? p.nom : "", horsParcelle: (lat != null && !p), essence: [], type: [], severite: "", note: "", date: isoJour(), auteur: user ? user.nom : "", cree: Date.now(), photos: [] };
+  releveEnCours = r;
+  // Si le GPS n'a pas encore de position, on la remplit automatiquement dès le premier point.
+  if (lat == null) {
+    const once = pos => { if (!releveEnCours || releveEnCours.id !== r.id) { retire(); return; } r.lat = +pos.lat.toFixed(6); r.lng = +pos.lng.toFixed(6); const pp = detecterParcelle(z, r.lat, r.lng); if (!r.parcelleId) { r.parcelleId = pp ? pp.id : ""; r.parcelleNom = pp ? pp.nom : ""; r.horsParcelle = !pp; } majPositionReleve(z, r); retire(); };
+    const retire = () => { ecouteursGps = ecouteursGps.filter(f => f !== once); };
+    ecouteursGps.push(once);
+  }
+  formReleve(z, null);
+}
+// Ouvre le formulaire d'un relevé (nouveau si obs absent, sinon édition).
+async function formReleve(z, obs) {
+  const isNew = !obs;
+  let r;
+  if (isNew) { r = releveEnCours; }
+  else {
+    const phs = (await dbAll("photos")).filter(x => x.obsId === obs.id);
+    r = Object.assign({}, obs, { essence: [...(obs.essence || [])], type: [...(obs.type || [])], photos: phs.map(x => ({ id: x.id, blob: x.blob, url: URL.createObjectURL(x.blob), saved: true })) });
+    releveEnCours = r;
+  }
+  rendreFormReleve(z, r, isNew);
+}
+function chipsSel(name, options, selected, multi) {
+  return `<div class="chips-sel" data-chips="${name}" ${multi ? 'data-multi="1"' : ""}>${options.map(o => `<button type="button" class="chip-sel ${(multi ? selected.includes(o) : selected === o) ? "on" : ""}" data-v="${esc(o)}">${esc(o)}</button>`).join("")}</div>`;
+}
+function blocPositionHtml(z, r) {
+  const pos = (r.lat != null) ? `📍 ${r.lat}, ${r.lng}` : "Position GPS en attente…";
+  const opts = `<option value="">— Hors parcelle —</option>` + (z.parcelles || []).map(p => `<option value="${p.id}" ${p.id === r.parcelleId ? "selected" : ""}>${esc(p.nom || "Parcelle")}</option>`).join("");
+  return `<div class="rel-pos-tete"><div><small>Parcelle détectée</small><select id="relParc">${opts}</select></div><button type="button" class="lien" id="relGps">📍 Reprendre la position</button></div><div class="rel-coord">${esc(pos)}</div>`;
+}
+function majPositionReleve(z, r) { const el = $("relPos"); if (el) el.innerHTML = blocPositionHtml(z, r); brancherPosition(z, r); }
+function brancherPosition(z, r) {
+  const sel = $("relParc");
+  if (sel) sel.onchange = () => { const p = (z.parcelles || []).find(x => x.id === sel.value); r.parcelleId = p ? p.id : ""; r.parcelleNom = p ? p.nom : ""; r.horsParcelle = !p; };
+  const g = $("relGps");
+  if (g) g.onclick = () => {
+    demarrerGps(false);
+    if (!gpsPos) { toast("Position GPS pas encore connue, patientez quelques secondes", 1); return; }
+    r.lat = +gpsPos.lat.toFixed(6); r.lng = +gpsPos.lng.toFixed(6);
+    const p = detecterParcelle(z, r.lat, r.lng); r.parcelleId = p ? p.id : ""; r.parcelleNom = p ? p.nom : ""; r.horsParcelle = !p;
+    majPositionReleve(z, r); toast(p ? "Parcelle : " + p.nom : "Position prise (hors parcelle)");
+  };
+}
+function majPhotosReleve() {
+  const el = $("relPhotos"); if (!el || !releveEnCours) return;
+  const ph = releveEnCours.photos;
+  el.innerHTML = ph.length ? ph.map((p, i) => `<div class="rel-vign"><img src="${p.url}" alt=""><button type="button" class="rel-vsup" data-vsup="${i}" aria-label="Supprimer">✕</button></div>`).join("") : `<p class="note">Aucune photo pour l'instant.</p>`;
+  el.querySelectorAll("[data-vsup]").forEach(b => b.onclick = async () => {
+    const i = +b.dataset.vsup, p = ph[i]; if (!p) return;
+    if (p.saved) await dbDel("photos", p.id);
+    ph.splice(i, 1); majPhotosReleve();
+  });
+}
+function rendreFormReleve(z, r, isNew) {
+  const h = `
+    <button type="button" class="lien zone-retour" id="relRetour">‹ ${esc(z.nom || "Dossier")}</button>
+    <div id="relPos" class="rel-pos">${blocPositionHtml(z, r)}</div>
+    <h3>Photos</h3>
+    <button class="btn btn1" id="relCam">📷 Prendre une photo</button>
+    <div class="rel-photos" id="relPhotos"></div>
+    <h3>Essence concernée</h3>${chipsSel("essence", ESSENCES_SUIVI, r.essence, true)}
+    <h3>Type de dépérissement</h3>${chipsSel("type", TYPES_DEPER, r.type, true)}
+    <h3>Sévérité</h3>${chipsSel("severite", SEVERITES, r.severite, false)}
+    <h3>Description</h3>
+    <textarea id="relNote" rows="4" placeholder="Observations : symptômes, proportion de tiges touchées, essences, accès, urgence d'intervention…">${esc(r.note || "")}</textarea>
+    <label class="champ" style="margin-top:12px">Date du relevé<input id="relDate" type="date" value="${esc(r.date || isoJour())}"></label>
+    <button class="btn btn1" id="relSave" style="margin-top:14px">💾 Enregistrer le relevé</button>
+    ${isNew ? "" : `<button class="btn danger" id="relSup">Supprimer ce relevé</button>`}`;
+  ouvrirSheet(isNew ? "Nouveau relevé" : "Relevé · " + (r.parcelleNom || ""), h, true);
+  brancherPosition(z, r);
+  majPhotosReleve();
+  $("relRetour").onclick = () => { releveEnCours = null; ouvrirZone(z); };
+  $("relCam").onclick = () => $("fichierObs").click();
+  $("relDate").onchange = e => r.date = e.target.value;
+  // Chips (essence, type, sévérité)
+  $("sheetCorps").querySelectorAll(".chips-sel").forEach(g => g.querySelectorAll("[data-v]").forEach(b => b.onclick = () => {
+    const name = g.dataset.chips, multi = g.dataset.multi, v = b.dataset.v;
+    if (multi) { const arr = r[name]; const i = arr.indexOf(v); if (i >= 0) arr.splice(i, 1); else arr.push(v); b.classList.toggle("on"); }
+    else { r[name] = r[name] === v ? "" : v; g.querySelectorAll("[data-v]").forEach(x => x.classList.toggle("on", x === b && r[name] === v)); }
+  }));
+  $("relSave").onclick = () => enregistrerReleve(z, r, isNew);
+  if (!isNew) $("relSup").onclick = () => supprimerReleve(z, r);
+}
+async function enregistrerReleve(z, r, isNew) {
+  r.note = ($("relNote").value || "").trim();
+  r.date = $("relDate").value || r.date;
+  if (!r.photos.length && !r.note && !r.type.length) { toast("Ajoutez au moins une photo ou une description", 1); return; }
+  for (const ph of r.photos) if (!ph.saved) { await dbPut("photos", { id: ph.id, obsId: r.id, zoneId: z.id, module: z.module, nom: `${z.module}_${r.id.slice(0, 6)}_${ph.id.slice(0, 4)}.jpg`, blob: ph.blob, envoye: false }); ph.saved = true; }
+  const obs = { id: r.id, module: z.module, zoneId: z.id, parcelleId: r.parcelleId, parcelleNom: r.parcelleNom, horsParcelle: !!r.horsParcelle, lat: r.lat, lng: r.lng, essence: r.essence, type: r.type, severite: r.severite, note: r.note, date: r.date, auteur: r.auteur, cree: r.cree || Date.now(), maj: Date.now(), nbPhotos: r.photos.length };
+  await dbPut("observations", obs);
+  const i = observations.findIndex(x => x.id === obs.id);
+  if (i >= 0) observations[i] = obs; else observations.push(obs);
+  releveEnCours = null;
+  dessinerObs(z); ouvrirZone(z);
+  toast("Relevé enregistré" + (isNew ? "" : " (modifié)"));
+}
+async function supprimerReleve(z, r) {
+  if (!confirm("Supprimer ce relevé et ses photos ?")) return;
+  for (const x of (await dbAll("photos")).filter(p => p.obsId === r.id)) await dbDel("photos", x.id);
+  await dbDel("observations", r.id);
+  observations = observations.filter(x => x.id !== r.id);
+  releveEnCours = null;
+  dessinerObs(z); ouvrirZone(z);
+  toast("Relevé supprimé");
+}
+$("fichierObs").onchange = async e => {
+  const files = [...e.target.files]; e.target.value = "";
+  if (!releveEnCours) return;
+  for (const f of files) { try { const blob = await reduirePhoto(f); releveEnCours.photos.push({ id: uuid(), blob, url: URL.createObjectURL(blob), saved: false }); } catch (_) { toast("Photo illisible", 1); } }
+  majPhotosReleve();
+};
 
 // ---- Carte et couches -----------------------------------------
 // Catalogue tire de la configuration publique de cartes.gouv.fr (Geoplateforme IGN).
