@@ -22,6 +22,7 @@
 </div>
 
 <div class="top">
+  <button class="rond" id="btnModules" aria-label="Changer de module" title="Modules">🧩</button>
   <button class="rond" id="btnCouches" aria-label="Couches" title="Couches">🗺️</button>
   <button class="rond" id="btnRecherche" aria-label="Rechercher une parcelle ou un lieu" title="Rechercher">🔍</button>
   <button class="rond" id="btnGps" aria-label="Ma position" title="Ma position">📍</button>
@@ -76,11 +77,24 @@
     <div id="lErr" class="err"></div>
   </div>
 </div>
+<div id="modules" class="login" hidden>
+  <div class="login-box modules-box">
+    <div class="logo">🌲</div><h1>ProspectBois</h1>
+    <p class="mod-sous">Choisissez un module</p>
+    <button class="mod-carte" data-mod="bois"><span>🌲</span><div><b>Prospection bois</b><small>Achat de bois sur pied en forêt privée</small></div></button>
+    <button class="mod-carte" data-mod="reboisement_prosp"><span>🌱</span><div><b>Prospection reboisement</b><small>Parcelles à reboiser ou replanter</small></div><em class="mod-soon">bientôt</em></button>
+    <button class="mod-carte" data-mod="import"><span>📥</span><div><b>Importation</b><small>GPX, KML, Shapefile, GeoJSON</small></div></button>
+    <button class="mod-carte" data-mod="sanitaire"><span class="mod-svg"><svg viewBox="0 0 24 24" width="30" height="30" aria-hidden="true"><polygon points="12,2 8.5,8 10.5,8 7.5,13 9.5,13 6,19 18,19 14.5,13 16.5,13 13.5,8 15.5,8" fill="#9c5a24"/><path d="M12 5 L13.6 8 M12 10 L14 12.5 M12 13.5 L9.5 16" stroke="#6b3e17" stroke-width="0.7" fill="none" stroke-linecap="round"/><rect x="11.2" y="19" width="1.6" height="3" fill="#5a3a1a"/></svg></span><div><b>Suivi sanitaire</b><small>Dépérissements + compte rendu</small></div></button>
+    <button class="mod-carte" data-mod="reboisement_suivi"><span>🌿</span><div><b>Suivi reboisement / travaux</b><small>Taux de reprise, dégagements…</small></div><em class="mod-soon">bientôt</em></button>
+  </div>
+</div>
 <div id="toast" class="toast"></div>
 <input type="file" id="fichierPhoto" accept="image/*" capture="environment" multiple hidden>
 <input type="file" id="fichierGpx" accept=".gpx,application/gpx+xml,text/xml" hidden>
 <input type="file" id="fichierPoly" accept=".kml,.kmz,.geojson,.json,.gpx,.zip" hidden>
 <input type="file" id="fichierDoc" accept="image/*,application/pdf" capture="environment" hidden>
+<input type="file" id="fichierZone" accept=".gpx,.kml,.kmz,.geojson,.json,.zip" hidden multiple>
+<input type="file" id="fichierObs" accept="image/*" capture="environment" multiple hidden>
 <script src="vendor/leaflet.js"></script>
 <script src="vendor/jszip.min.js"></script>
 <script src="vendor/shp.min.js"></script>
