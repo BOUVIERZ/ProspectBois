@@ -761,6 +761,50 @@ async function genererCompteRendu(z) {
   } finally { if (zoneCourante === z) rendreZone(z); }
 }
 
+// ---- Compte rendu IA de PROSPECTION (module bois) : données du dossier + photos → serveur ----
+async function compteRenduProspection(d) {
+  if (!apiUrl || !user) { toast("Connexion requise pour générer le compte rendu", 1); return; }
+  if (!d.enregistre) { toast("Enregistre d'abord le dossier", 1); return; }
+  if (!confirm(`Générer le compte rendu IA de prospection pour « ${d.nom} » ?\n\nL'IA analyse les données et les photos. Comptez 30 à 60 secondes.`)) return;
+  const btn = $("fCRIA"); if (btn) { btn.disabled = true; btn.textContent = "⏳ Génération en cours… (30–60 s)"; }
+  try {
+    const phs = (await dbAll("photos")).filter(x => x.dossierId === d.id).slice(0, MAX_PHOTOS_TOTAL);
+    const photos = []; for (const x of phs) photos.push(await b64(x.blob));
+    const parcelles = d.parcelles.map(p => {
+      const src = peuplObj(d, p);
+      return {
+        nom: titreParcelle(p), contenance: p.contenance ? ha(p.contenance) : "", type: TYPES[typeDe(p)].l,
+        nature: natureDe(d, p), essences: valeurLisibleDe(src, "essence"), traitement: valeurLisibleDe(src, "traitement"),
+        diametre: valeurLisibleDe(src, "diametre"), qualite: valeurLisibleDe(src, "qualite"),
+        sanitaire: valeurLisibleDe(src, "sanitaire"), couvert: valeurLisibleDe(src, "couvert"),
+        zonage: (p.zonage || []).map(z => z.type).join(", ")
+      };
+    });
+    const lis = lisibleDossier(d), surf = d.parcelles.reduce((s, p) => s + (p.contenance || 0), 0);
+    const r = await apiPost({
+      action: "compte_rendu_ia", module: "prospection", dossierId: d.id, dossierNom: d.nom,
+      dossierPros: {
+        nom: d.nom, commune: [...new Set(d.parcelles.map(p => p.commune).filter(Boolean))].join(", "),
+        proprietaires: proprietairesDe(d).join(", "), surface: ha(surf), lieu_dit: d.donnees.lieu_dit || "", auteur: d.auteur,
+        exploitation: { pente: lis.pente, topo: lis.topo, exploitation: lis.exploitation, saison: lis.saison, desserte: lis.desserte },
+        reglementation: { tonnage: lis.tonnage, periode: lis.periode, degel: lis.degel, autre: lis.regle_autre }
+      },
+      parcelles, photos
+    });
+    if (!r) { toast("Serveur injoignable — réessayez avec du réseau", 1); return; }
+    if (r.error) {
+      const msg = r.error === "cle_ia_absente" ? "Clé API non configurée sur le serveur"
+        : /inconnue/i.test(r.error) ? "Fonction IA absente du serveur : redéployez le web app"
+        : r.error === "ia_echec" ? "L'IA n'a pas répondu, réessayez dans un instant"
+        : r.error === "doc_echec" ? "Document impossible à créer (voir journal Apps Script)"
+        : "Erreur : " + r.error;
+      toast(msg, 1); return;
+    }
+    if (r.url) { d.crIaUrl = r.url; await dbPut("dossiers", d); toast("Compte rendu généré ✓"); if (dossierCourant && dossierCourant.id === d.id) afficherDossier(); }
+    else toast("Compte rendu généré, mais lien non renvoyé", 1);
+  } finally { const b2 = $("fCRIA"); if (b2) { b2.disabled = false; b2.textContent = "📝 Compte rendu de prospection (IA)"; } }
+}
+
 // ---- Carte et couches -----------------------------------------
 // Catalogue tire de la configuration publique de cartes.gouv.fr (Geoplateforme IGN).
 const PATRINAT = "Données INPN / PatriNat (MNHN), diffusées par la Géoplateforme.";
@@ -2233,6 +2277,8 @@ function afficherFiche(d) {
   if (d.parcelles.some(p => p.geom)) h += `<button class="btn btn2" id="fGpx" type="button">📤 Exporter ce dossier en GPX</button>`;
   h += `<h3>Récapitulatif complet</h3><p class="note">Peuplement, zonage et réglementation réunis sur une fiche : aperçu à l'écran, téléchargement Word ou envoi par e-mail. La fiche est aussi classée automatiquement dans le dossier Drive.</p>`;
   h += `<div class="boutons"><button class="btn" id="fApercu" type="button">👁 Aperçu de la fiche</button></div><div class="boutons"><button class="btn btn2" id="fWord" type="button">📄 Télécharger (Word)</button><button class="btn btn2" id="fMail" type="button">✉️ Par e-mail</button></div><div class="boutons"><button class="btn btn2" id="fDrive" type="button">💾 Enregistrer la fiche dans le Drive</button></div>`;
+  if (d.enregistre) h += `<button class="btn" id="fCRIA" type="button" style="margin-top:6px">📝 Compte rendu de prospection (IA)</button>`;
+  if (d.crIaUrl) h += `<a class="btn btn2" style="text-align:center;text-decoration:none" href="${esc(d.crIaUrl)}" target="_blank" rel="noopener">📁 Ouvrir le dernier compte rendu IA</a>`;
   if (arch) h += `<button class="btn btn2" id="fRestaurer" type="button">↩️ Remettre dans l'appli</button>`;
   else if (peutGererDossier(d)) h += peutEditer() ? `<button class="btn btn2" id="fModif" type="button">✏️ Modifier la saisie</button>` : `<p class="note">Déverrouillez le cadenas 🔓 pour modifier la saisie. Le suivi se renseigne à tout moment.</p>`;
   else h += `<p class="note">Dossier de ${esc(d.auteur)} : suivi en lecture seule. ${esc(d.auteur)} peut vous ouvrir la gestion depuis « Partage ».</p>`;
@@ -2370,6 +2416,7 @@ function brancherFiche(d) {
   $("fMail").onclick = async () => { await envoyerParMail(await ficheDossier(d), `Fiche récapitulative ${d.nom}`); classerFicheDrive(d); };
   if ($("fDrive")) $("fDrive").onclick = async () => { if (!d.enregistre) { toast("Enregistre d'abord le dossier", 1); return; } await classerFicheDrive(d); toast("Fiche récapitulative classée dans le Drive"); };
   if ($("fCarte")) $("fCarte").onclick = () => cartePresentation(d);
+  if ($("fCRIA")) $("fCRIA").onclick = () => compteRenduProspection(d);
   if ($("fGpx")) $("fGpx").onclick = () => exporterGpx(d);
   if ($("fRestaurer")) $("fRestaurer").onclick = () => restaurer(d);
   if ($("fArchiver")) $("fArchiver").onclick = () => choisirArchivage(d);
