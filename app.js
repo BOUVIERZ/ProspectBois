@@ -742,8 +742,23 @@ async function genererCompteRendu(z) {
       }
       releves.push({ parcelle: o.parcelleNom || "Hors parcelle", essence: o.essence || [], type: o.type || [], severite: o.severite || "", note: o.note || "", date: o.date || "", lat: o.lat, lng: o.lng, photos: images });
     }
+    // Carte du compte rendu : fond ortho IGN + contours des parcelles + marqueurs des relevés
+    const col = COUL_MODULE[z.module] || COUL_MODULE.sanitaire;
+    const aContour = (z.parcelles || []).some(p => p.ring && p.ring.length >= 3);
+    const aPoint = os.some(o => isFinite(o.lat) && isFinite(o.lng));
+    const carte = (aContour || aPoint) ? await imageCarteCR(grp => {
+      (z.parcelles || []).forEach(p => {
+        if (!p.ring || p.ring.length < 3 || p.visible === false) return;
+        const lay = L.polygon(ringVersLatLng(p.ring), { color: col.o, weight: 1.6, fillColor: col.c, fillOpacity: .2 }).addTo(grp);
+        if (p.nom) lay.bindTooltip(esc(p.nom), { permanent: true, direction: "center", className: "cp-lbl", opacity: 1 });
+      });
+      os.forEach(o => {
+        if (!isFinite(o.lat) || !isFinite(o.lng)) return;
+        L.marker([o.lat, o.lng], { icon: L.divIcon({ className: "marq-obs", html: `<span class="mo-pin">${SVG_SAPIN_SEC}</span>`, iconSize: [28, 28], iconAnchor: [14, 26] }) }).addTo(grp);
+      });
+    }, [{ nom: "Parcelles suivies", c: col.c }, { nom: "Relevé de terrain", c: "#9c5a24" }]) : null;
     const r = await apiPost({
-      action: "compte_rendu_ia", module: z.module, zoneId: z.id,
+      action: "compte_rendu_ia", module: z.module, zoneId: z.id, carte,
       dossier: { nom: z.nom || "", proprietaire: z.proprietaire || "", commune: z.commune || "", auteur: z.auteur || (user ? user.nom : "") },
       releves
     });
@@ -781,8 +796,17 @@ async function compteRenduProspection(d) {
       };
     });
     const lis = lisibleDossier(d), surf = d.parcelles.reduce((s, p) => s + (p.contenance || 0), 0);
+    // Carte du compte rendu : fond ortho IGN + contours des parcelles (façon QGIS)
+    const carte = d.parcelles.some(p => p.geom) ? await imageCarteCR(grp => {
+      d.parcelles.filter(p => p.geom).forEach(p => {
+        const col = couleurParcelle(d, p);
+        const lay = L.geoJSON(p.geom, { style: { color: col.o, weight: 1.4, fillColor: col.c, fillOpacity: .5 } }).addTo(grp);
+        const lab = (sansZero(p.section) + " " + sansZero(p.numero)).trim();
+        if (lab) lay.bindTooltip(lab, { permanent: true, direction: "center", className: "cp-lbl", opacity: 1 });
+      });
+    }, legendeProspection(d)) : null;
     const r = await apiPost({
-      action: "compte_rendu_ia", module: "prospection", dossierId: d.id, dossierNom: d.nom,
+      action: "compte_rendu_ia", module: "prospection", dossierId: d.id, dossierNom: d.nom, carte,
       dossierPros: {
         nom: d.nom, commune: [...new Set(d.parcelles.map(p => p.commune).filter(Boolean))].join(", "),
         proprietaires: proprietairesDe(d).join(", "), surface: ha(surf), lieu_dit: d.donnees.lieu_dit || "", auteur: d.auteur,
@@ -3075,6 +3099,64 @@ async function resoudreEnAttente() {
 
 // ---- Carte de presentation (PDF a imprimer pour la mairie) ----
 let cpMap = null, cpFond = "plan", cpTable = true, cpTaille = 1, cpLabels = true;
+// ---- Image carto pour les comptes rendus (fond ortho IGN + parcelles), façon carte de présentation ----
+// `ajouter(grp)` ajoute les polygones/marqueurs au featureGroup ; `legende` = [{nom, c}]. Renvoie un JPEG base64 (sans préfixe) ou null.
+function attendreTuiles(tl, max) {
+  return new Promise(res => {
+    let fini = false; const ok = () => { if (fini) return; fini = true; res(); };
+    try { tl.on("load", ok); } catch (e) {}
+    setTimeout(ok, max);
+  });
+}
+async function imageCarteCR(ajouter, legende) {
+  if (typeof html2canvas === "undefined" || typeof L === "undefined") return null;
+  const wrap = document.createElement("div");
+  wrap.id = "crCarteWrap";
+  wrap.style.cssText = "position:fixed;inset:0;z-index:9000;background:rgba(255,255,255,.97);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px";
+  wrap.innerHTML = `<div style="font-weight:600;color:#2f5a28">🗺️ Préparation de la carte du compte rendu…</div>
+    <div id="crCarte" style="position:relative;width:1000px;max-width:94vw;height:620px;max-height:66vh;border:1px solid #bbb;overflow:hidden;border-radius:6px"></div>`;
+  document.body.appendChild(wrap);
+  let b64 = null, m = null;
+  try {
+    m = L.map("crCarte", { zoomControl: false, attributionControl: true, preferCanvas: true });
+    m.attributionControl.setPrefix("");
+    const tl = wmts("ORTHOIMAGERY.ORTHOPHOTOS", "normal", "image/jpeg", "PM_0_19", { maxNativeZoom: 19, crossOrigin: true });
+    tl.addTo(m);
+    const grp = L.featureGroup();
+    ajouter(grp);
+    grp.addTo(m);
+    L.control.scale({ metric: true, imperial: false, position: "bottomleft", maxWidth: 170 }).addTo(m);
+    // Flèche nord
+    const nord = L.DomUtil.create("div", "", m.getContainer());
+    nord.style.cssText = "position:absolute;top:8px;right:8px;z-index:500;background:rgba(255,255,255,.85);border-radius:6px;padding:2px 3px";
+    nord.innerHTML = '<svg viewBox="0 0 24 44" width="20" height="36"><polygon points="12,2 19,22 12,16 5,22" fill="#17240f"/><polygon points="12,2 12,16 5,22" fill="#4a6a3a"/><text x="12" y="38" text-anchor="middle" font-family="Arial" font-size="12" font-weight="700" fill="#17240f">N</text></svg>';
+    // Légende
+    if (legende && legende.length) {
+      const lg = L.DomUtil.create("div", "", m.getContainer());
+      lg.style.cssText = "position:absolute;bottom:8px;right:8px;z-index:500;background:rgba(255,255,255,.9);border-radius:6px;padding:6px 8px;font:13px/1.35 Arial,sans-serif;max-width:46%";
+      lg.innerHTML = legende.map(x => `<div style="display:flex;align-items:center;gap:6px;margin:1px 0"><span style="width:12px;height:12px;border-radius:2px;flex:0 0 auto;background:${x.c};border:1px solid rgba(0,0,0,.35)"></span>${esc(x.nom)}</div>`).join("");
+    }
+    try { m.fitBounds(grp.getBounds().pad(.12), { maxZoom: 18 }); } catch (e) {}
+    m.invalidateSize();
+    await attendreTuiles(tl, 5500);
+    await new Promise(r => setTimeout(r, 450));
+    const canvas = await html2canvas($("crCarte"), { useCORS: true, scale: 1.6, backgroundColor: "#ffffff", logging: false });
+    b64 = canvas.toDataURL("image/jpeg", 0.82).split(",")[1];
+  } catch (e) { b64 = null; }
+  finally { if (m) { try { m.remove(); } catch (e) {} } wrap.remove(); }
+  return b64;
+}
+
+// Légende (peuplements / types présents) pour la carte d'un dossier de prospection.
+function legendeProspection(d) {
+  const ps = d.parcelles.filter(p => p.geom || p.ring), L2 = [];
+  Object.keys(PEUPL).forEach(n => { if (ps.some(p => !sansBois(typeDe(p)) && natureDe(d, p) === n)) L2.push({ nom: n, c: PEUPL[n].c }); });
+  if (ps.some(p => !sansBois(typeDe(p)) && !PEUPL[natureDe(d, p)])) L2.push({ nom: "Bois (peuplement non précisé)", c: PEUPL_DEFAUT.c });
+  if (ps.some(p => typeDe(p) === "PASSAGE")) L2.push({ nom: "Droit de passage", c: TYPES.PASSAGE.c });
+  if (ps.some(p => typeDe(p) === "SOL_NU")) L2.push({ nom: "Sol nu", c: TYPES.SOL_NU.c });
+  return L2;
+}
+
 function cartePresentation(d) {
   const parcelles = d.parcelles.filter(p => p.geom);
   if (!parcelles.length) { toast("Aucune parcelle avec contour à cartographier", 1); return; }
